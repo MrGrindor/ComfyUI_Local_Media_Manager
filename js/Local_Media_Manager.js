@@ -890,6 +890,15 @@ app.registerExtension({
                 const renderedCards = new Map();
                 let selectedPathSet = new Set();
                 let scrollRafPending = false;
+                let savedScrollTop = 0;
+                let galleryHidden = false;
+                
+                // Hiding an element (display: none) throws away its scroll position, so remember it ourselves.
+                const restoreScrollIfNeeded = () => {
+                    if (!galleryHidden || cardholder.clientHeight === 0) return;
+                    galleryHidden = false;
+                    if (cardholder.scrollTop !== savedScrollTop) cardholder.scrollTop = savedScrollTop;
+                };
                 
                 const debounce = (func, delay) => { let timeoutId; return (...args) => { clearTimeout(timeoutId); timeoutId = setTimeout(() => func.apply(this, args), delay); }; };
                 
@@ -915,6 +924,12 @@ app.registerExtension({
                 // No DOM measuring and no relayout when thumbnails finish loading.
                 const calculateFullLayout = () => {
                     const containerWidth = cardholder.clientWidth;
+                    if (containerWidth === 0 && allItems.length > 0) {
+                        // The node is hidden (e.g. ComfyUI hides DOM widgets when the canvas is zoomed out).
+                        // Keep the current layout and cards so the scroll position can be restored when it reappears.
+                        galleryHidden = true;
+                        return;
+                    }
                     if (containerWidth === 0 || allItems.length === 0) {
                         sizer.style.height = '0px';
                         layoutData = [];
@@ -947,6 +962,7 @@ app.registerExtension({
                     }
                     
                     sizer.style.height = `${Math.max(0, totalRows * (rowHeight + CARD_GAP) - CARD_GAP)}px`;
+                    restoreScrollIfNeeded();
                     
                     updateVisibleItemsAndRender(sizeChanged);
                 };
@@ -1015,7 +1031,14 @@ app.registerExtension({
                     });
                 };
                 
-                new ResizeObserver(debouncedLayout).observe(cardholder);
+                new ResizeObserver(() => {
+                    if (cardholder.clientWidth === 0 || cardholder.clientHeight === 0) {
+                        galleryHidden = true;
+                    } else {
+                        restoreScrollIfNeeded();
+                    }
+                    debouncedLayout();
+                }).observe(cardholder);
                 new ResizeObserver(() => renderBreadcrumb(pathInput.value)).observe(breadcrumbContainer);
                 
                 async function setUiState(nodeId, state) {
@@ -1380,6 +1403,7 @@ app.registerExtension({
                             clearRenderedCards();
                             galleryContainer.querySelectorAll('.lmm-selection-badge').forEach(badge => badge.remove());
                             cardholder.scrollTop = 0;
+                            savedScrollTop = 0;
                         } else {
                             const existingPaths = new Set(allItems.map(i => i.path));
                             const newItems = items.filter(i => !existingPaths.has(i.path));
@@ -1730,6 +1754,8 @@ app.registerExtension({
                 });
                 
                 cardholder.onscroll = () => {
+                    if (galleryHidden || cardholder.clientHeight === 0) return;
+                    savedScrollTop = cardholder.scrollTop;
                     scheduleVisibleUpdate();
                     if (cardholder.scrollTop + cardholder.clientHeight >= cardholder.scrollHeight - 300 && !isLoading && currentPage < totalPages) { 
                         fetchImages.call(this, currentPage + 1, true, false); 
