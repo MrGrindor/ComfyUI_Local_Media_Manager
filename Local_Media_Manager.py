@@ -12,6 +12,7 @@ import hashlib
 import shutil
 from send2trash import send2trash
 import time
+import asyncio
 import cv2
 import torchaudio
 import subprocess
@@ -893,9 +894,9 @@ async def get_local_images(request):
     sort_by = request.query.get('sort_by', 'name')
     sort_order = request.query.get('sort_order', 'asc')
 
-    all_items_with_meta = []
-
-    try:
+    def build_listing():
+        all_items_with_meta = []
+        pinned_items = []
         def check_tags(item_tags):
             lower_item_tags = [t.lower() for t in item_tags]
             if not filter_tags:
@@ -937,7 +938,7 @@ async def get_local_images(request):
         elif search_mode == 'local':
             directory_items = get_cached_directory_data(directory, force_refresh)
             if directory_items is None:
-                return web.json_response({"error": "Directory not found or is invalid."}, status=404)
+                return None
 
             for item in directory_items:
                 if not check_tags(item.get('tags', [])):
@@ -985,11 +986,19 @@ async def get_local_images(request):
         end = start + per_page
         paginated_items = all_items_with_meta[start:end]
         
-        return web.json_response({
+        return {
             "items": paginated_items, "total_pages": (len(all_items_with_meta) + per_page - 1) // per_page,
             "current_page": page, "current_directory": directory, "parent_directory": parent_directory,
-            "is_global_search": search_mode == 'global' and filter_tags
-        })
+            "is_global_search": bool(search_mode == 'global' and filter_tags)
+        }
+
+    try:
+        # Directory scans open every file (workflow detection, stat calls) and can take seconds on
+        # large folders; run them off the event loop so the ComfyUI server stays responsive.
+        result = await asyncio.get_running_loop().run_in_executor(None, build_listing)
+        if result is None:
+            return web.json_response({"error": "Directory not found or is invalid."}, status=404)
+        return web.json_response(result)
     except Exception as e: 
         print(f"LMM Error: {e}")
         return web.json_response({"error": str(e)}, status=500)
@@ -1097,6 +1106,39 @@ def get_thumbnail_cache_path(filepath, is_video=False):
     filename = hashlib.md5(filepath.encode('utf-8')).hexdigest()
     return os.path.join(THUMBNAIL_CACHE_DIR, filename + ".webp")
 
+_THUMBNAIL_SEMAPHORE = None
+
+def _get_thumbnail_semaphore():
+    global _THUMBNAIL_SEMAPHORE
+    if _THUMBNAIL_SEMAPHORE is None:
+        _THUMBNAIL_SEMAPHORE = asyncio.Semaphore(max(2, min(8, (os.cpu_count() or 4) // 2)))
+    return _THUMBNAIL_SEMAPHORE
+
+def _generate_thumbnail(filepath, cache_path, is_video):
+    tmp_path = cache_path + ".tmp"
+    if is_video:
+        try:
+            video_cap = cv2.VideoCapture(filepath)
+            if not video_cap.isOpened():
+                raise IOError("Cannot open video file")
+            ret, frame = video_cap.read()
+            if not ret:
+                raise ValueError("Cannot read frame from video")
+
+            img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            img.thumbnail([320, 320], Image.LANCZOS)
+            img.save(tmp_path, "WEBP", quality=80)
+        finally:
+            if 'video_cap' in locals() and video_cap.isOpened():
+                video_cap.release()
+    else:
+        with Image.open(filepath) as img:
+            img.draft('RGB', (640, 640))
+            img.load()
+        img.thumbnail([320, 320], Image.LANCZOS)
+        img.save(tmp_path, "WEBP", quality=85)
+    os.replace(tmp_path, cache_path)
+
 @prompt_server.routes.get("/local_image_gallery/thumbnail")
 async def get_thumbnail(request):
     filepath = request.query.get('filepath')
@@ -1114,26 +1156,11 @@ async def get_thumbnail(request):
         return web.FileResponse(cache_path)
 
     try:
-        if is_video:
-            try:
-                video_cap = cv2.VideoCapture(filepath)
-                if not video_cap.isOpened():
-                    raise IOError("Cannot open video file")
-                ret, frame = video_cap.read()
-                if not ret:
-                    raise ValueError("Cannot read frame from video")
-
-                img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                img.thumbnail([320, 320], Image.LANCZOS)
-                img.save(cache_path, "WEBP", quality=80)
-            finally:
-                if 'video_cap' in locals() and video_cap.isOpened():
-                    video_cap.release()
-        else:
-            img = Image.open(filepath)
-            img.thumbnail([320, 320], Image.LANCZOS)
-            img.save(cache_path, "WEBP", quality=85)
-
+        # Decoding/resizing is CPU heavy: do it in a worker thread, limited in parallel, so a
+        # folder full of uncached thumbnails doesn't freeze the server and the UI.
+        async with _get_thumbnail_semaphore():
+            if not (os.path.exists(cache_path) and os.path.getmtime(cache_path) > os.path.getmtime(filepath)):
+                await asyncio.get_running_loop().run_in_executor(None, _generate_thumbnail, filepath, cache_path, is_video)
         return web.FileResponse(cache_path)
     except Exception as e:
         print(f"LocalMediaManager: Error generating thumbnail for {filepath}: {e}")

@@ -497,7 +497,8 @@ app.registerExtension({
                         #${uniqueId} .lmm-breadcrumb-ellipsis { color: #888; padding: 0 4px; user-select: none; font-weight: bold; }
                         
                         #${uniqueId} .lmm-cardholder { position: relative; overflow-y: auto; overflow-x: hidden; background: #222; padding: 0; border-radius: 5px; flex-grow: 1; min-height: 0; height: 0; width: 100%; transition: opacity 0.2s ease-in-out; box-sizing: border-box; }
-                        #${uniqueId} .lmm-gallery-card { position: absolute; border: 3px solid transparent; border-radius: 8px; box-sizing: border-box; transition: all 0.3s ease; display: flex; flex-direction: column; background-color: var(--comfy-input-bg); }
+                        #${uniqueId} .lmm-gallery-sizer { position: absolute; top: 0; left: 0; width: 1px; height: 0; pointer-events: none; visibility: hidden; }
+                        #${uniqueId} .lmm-gallery-card { position: absolute; top: 0; left: 0; border: 3px solid transparent; border-radius: 8px; box-sizing: border-box; transition: border-color 0.15s ease, box-shadow 0.15s ease; display: flex; flex-direction: column; overflow: hidden; background-color: var(--comfy-input-bg); contain: layout paint style; will-change: transform; }
                         #${uniqueId} .lmm-gallery-card.lmm-selected { border-color: #00FFC9; }
                         #${uniqueId} .lmm-gallery-card.lmm-edit-selected { border-color: #FFD700; box-shadow: 0 0 10px #FFD700; }
                         #${uniqueId} .lmm-selection-badge {
@@ -517,8 +518,8 @@ app.registerExtension({
                             z-index: 1;
                         }
                         
-                        #${uniqueId} .lmm-card-media-wrapper { cursor: pointer; flex-grow: 1; position: relative; display: flex; align-items: center; justify-content: center; min-height: 100px; }
-                        #${uniqueId} .lmm-gallery-card img, #${uniqueId} .lmm-gallery-card video { width: 100%; height: auto; border-top-left-radius: 5px; border-top-right-radius: 5px; display: block; }
+                        #${uniqueId} .lmm-card-media-wrapper { cursor: pointer; flex: 1 1 0; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background-color: #1a1a1a; border-top-left-radius: 5px; border-top-right-radius: 5px; }
+                        #${uniqueId} .lmm-gallery-card img, #${uniqueId} .lmm-gallery-card video { width: 100%; height: 100%; object-fit: contain; display: block; }
                         #${uniqueId} .lmm-folder-card, #${uniqueId} .lmm-audio-card { cursor: pointer; background-color: transparent; flex-grow: 1; padding: 10px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
                         #${uniqueId} .lmm-folder-card:hover, #${uniqueId} .lmm-audio-card:hover { background-color: #444; }
                         #${uniqueId} .lmm-folder-icon, #${uniqueId} .lmm-audio-icon { width: 60%; height: 60%; margin-bottom: 8px; }
@@ -539,7 +540,7 @@ app.registerExtension({
                         #${uniqueId} .lmm-card-info-panel { 
                             flex-shrink: 0; background-color: var(--comfy-input-bg); 
                             padding: 4px; border-bottom-left-radius: 5px; border-bottom-right-radius: 5px; 
-                            min-height: 48px; position: relative;
+                            height: 48px; overflow: hidden; position: relative;
                             display: flex; flex-direction: column; align-items: flex-start;
                             box-sizing: border-box;
                         }
@@ -572,7 +573,8 @@ app.registerExtension({
                         #${uniqueId} .lmm-star-rating { font-size: 16px; cursor: pointer; color: #555; }
                         #${uniqueId} .lmm-star-rating .lmm-star:hover { color: #FFD700 !important; }
                         #${uniqueId} .lmm-star-rating .lmm-star.lmm-rated { color: #FFC700; }
-                        #${uniqueId} .lmm-tag-list { display: flex; flex-wrap: wrap; gap: 3px; }
+                        #${uniqueId} .lmm-tag-list { display: flex; flex-wrap: nowrap; gap: 3px; width: 100%; overflow: hidden; padding-right: 24px; box-sizing: border-box; }
+                        #${uniqueId} .lmm-tag-list .lmm-tag { flex-shrink: 0; white-space: nowrap; }
                         #${uniqueId} .lmm-tag-list .lmm-tag { background-color: #006699; color: #fff; padding: 1px 4px; font-size: 10px; border-radius: 3px; cursor: pointer; }
                         #${uniqueId} .lmm-tag-list .lmm-tag:hover { background-color: #0088CC; }
                         #${uniqueId} .lmm-tag-editor { display: none; flex-wrap: wrap; gap: 5px; background-color: #2a2a2a; padding: 5px; border-radius: 4px; }
@@ -877,152 +879,141 @@ app.registerExtension({
                 
                 let allItems = []; 
                 let layoutData = [];
-                const VIRTUAL_SCROLL_PADDING = 500;
-                let columnCount = 0;
+                const VIRTUAL_SCROLL_PADDING = 400;
+                const MIN_CARD_WIDTH = 150;
+                const CARD_GAP = 5;
+                const INFO_PANEL_HEIGHT = 48;
+                let columnCount = 1;
                 let actualCardWidth = 0;
+                let rowHeight = 0;
+                let totalRows = 0;
+                const renderedCards = new Map();
+                let selectedPathSet = new Set();
+                let scrollRafPending = false;
                 
                 const debounce = (func, delay) => { let timeoutId; return (...args) => { clearTimeout(timeoutId); timeoutId = setTimeout(() => func.apply(this, args), delay); }; };
                 
+                // Spacer that gives the scroll container its full height without rendering every card.
+                const sizer = document.createElement("div");
+                sizer.className = "lmm-gallery-sizer";
+                cardholder.appendChild(sizer);
+                
+                // Removing a card also cancels its pending thumbnail request, so fast scrolling
+                // through a big folder doesn't queue up hundreds of downloads for cards already gone.
+                const removeCard = (card) => {
+                    const img = card.querySelector("img");
+                    if (img && !img.complete) img.src = "";
+                    card.remove();
+                };
+                
+                const clearRenderedCards = () => {
+                    renderedCards.forEach(removeCard);
+                    renderedCards.clear();
+                };
+                
+                // Fixed-row grid: every card has the same size, so positions are pure arithmetic.
+                // No DOM measuring and no relayout when thumbnails finish loading.
                 const calculateFullLayout = () => {
-                    const minCardWidth = 150, gap = 5, containerWidth = cardholder.clientWidth;
+                    const containerWidth = cardholder.clientWidth;
                     if (containerWidth === 0 || allItems.length === 0) {
-                        cardholder.style.height = '0px';
+                        sizer.style.height = '0px';
                         layoutData = [];
+                        totalRows = 0;
+                        clearRenderedCards();
                         return;
                     }
                     
                     placeholder.style.display = 'none';
                     
-                    columnCount = Math.max(1, Math.floor(containerWidth / (minCardWidth + gap)));
-                    const totalGapSpace = (columnCount - 1) * gap;
-                    actualCardWidth = (containerWidth - totalGapSpace) / columnCount;
-                    const columnHeights = new Array(columnCount).fill(0);
-
-                    const measuringDivId = `lmm-measuring-div-${uniqueId}`;
-                    let measuringDiv = galleryContainer.querySelector(`#${measuringDivId}`);
-                    if (!measuringDiv) {
-                        measuringDiv = document.createElement("div");
-                        measuringDiv.id = measuringDivId;
-                        measuringDiv.style.position = "absolute";
-                        measuringDiv.style.left = "-9999px";
-                        measuringDiv.style.visibility = "hidden";
-                        measuringDiv.style.pointerEvents = "none";
-                        galleryContainer.appendChild(measuringDiv);
-                    }
-
-                    layoutData = allItems.map((item, index) => {
-                        let aspectRatio = item.aspectRatio || 1.0; 
-
-                        if (!isFinite(aspectRatio) || aspectRatio <= 0) {
-                            aspectRatio = 1.0;
-                        }
-                        
-                        let imagePartHeight = actualCardWidth / aspectRatio;
-                        
-                        if (item.type === 'image' || item.type === 'video') {
-                            imagePartHeight = Math.max(imagePartHeight, 100); 
-
-                            const tags = item.tags.map(t => `<span class="lmm-tag">${t}</span>`).join('');
-                            const workflowTextBadge = item.has_workflow ? `<div class="lmm-workflow-text-badge">Workflow</div>` : '';
-                            const stars = Array.from({ length: 5 }, (_, i) => `<span class="lmm-star">☆</span>`).join('');
-
-                            const infoPanelHTML = `
-                                <div class="lmm-card-info-panel" style="width: ${actualCardWidth}px;">
-                                    <div class="lmm-info-top-row">
-                                        <div class="lmm-star-rating">${stars}</div>
-                                        ${workflowTextBadge}
-                                    </div>
-                                    <div class="lmm-tag-list">${tags}</div>
-                                </div>
-                            `;
-                            measuringDiv.innerHTML = infoPanelHTML;
-                            
-                            const infoPanelHeight = measuringDiv.querySelector('.lmm-card-info-panel').offsetHeight + 2;
-                            var cardHeight = imagePartHeight + infoPanelHeight;
-                        } else {
-                            var cardHeight = 150; 
-                        }
-                        
-                        const minHeight = Math.min(...columnHeights);
-                        const columnIndex = columnHeights.indexOf(minHeight);
-                        
-                        const position = {
-                            left: columnIndex * (actualCardWidth + gap),
-                            top: minHeight,
+                    const newColumnCount = Math.max(1, Math.floor((containerWidth + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)));
+                    const newCardWidth = Math.floor((containerWidth - (newColumnCount - 1) * CARD_GAP) / newColumnCount);
+                    const sizeChanged = newColumnCount !== columnCount || newCardWidth !== actualCardWidth;
+                    columnCount = newColumnCount;
+                    actualCardWidth = newCardWidth;
+                    rowHeight = actualCardWidth + INFO_PANEL_HEIGHT;
+                    totalRows = Math.ceil(allItems.length / columnCount);
+                    
+                    layoutData = new Array(allItems.length);
+                    for (let index = 0; index < allItems.length; index++) {
+                        const row = Math.floor(index / columnCount);
+                        const col = index % columnCount;
+                        layoutData[index] = {
+                            left: col * (actualCardWidth + CARD_GAP),
+                            top: row * (rowHeight + CARD_GAP),
                             width: actualCardWidth,
-                            height: cardHeight,
-                            columnIndex: columnIndex
+                            height: rowHeight,
+                            columnIndex: col
                         };
-                        
-                        columnHeights[columnIndex] += cardHeight + gap;
-                        return position;
-                    });
+                    }
                     
-                    measuringDiv.innerHTML = "";
+                    sizer.style.height = `${Math.max(0, totalRows * (rowHeight + CARD_GAP) - CARD_GAP)}px`;
                     
-                    const totalHeight = Math.max(...columnHeights);
-                    cardholder.style.height = `${totalHeight}px`;
-                    
-                    updateVisibleItemsAndRender();
+                    updateVisibleItemsAndRender(sizeChanged);
                 };
                 
                 const debouncedLayout = debounce(calculateFullLayout, 50);
                 
-                const updateVisibleItemsAndRender = () => {
+                const updateVisibleItemsAndRender = (forcePosition = false) => {
+                    if (allItems.length === 0 || totalRows === 0) {
+                        clearRenderedCards();
+                        renderSelectionBadges();
+                        return;
+                    }
                     const scrollTop = cardholder.scrollTop;
                     const viewHeight = cardholder.clientHeight;
-                    const viewStart = scrollTop - VIRTUAL_SCROLL_PADDING;
-                    const viewEnd = scrollTop + viewHeight + VIRTUAL_SCROLL_PADDING;
+                    const stride = rowHeight + CARD_GAP;
+                    const firstRow = Math.max(0, Math.floor((scrollTop - VIRTUAL_SCROLL_PADDING) / stride));
+                    const lastRow = Math.min(totalRows - 1, Math.floor((scrollTop + viewHeight + VIRTUAL_SCROLL_PADDING) / stride));
+                    const startIndex = firstRow * columnCount;
+                    const endIndex = Math.min(allItems.length - 1, (lastRow + 1) * columnCount - 1);
                     
-                    const newVisibleItems = [];
-                    allItems.forEach((item, index) => {
-                        const itemLayout = layoutData[index];
-                        if (!itemLayout) return;
-                        
-                        const itemTop = itemLayout.top;
-                        const itemBottom = itemLayout.top + itemLayout.height;
-                        
-                        if (itemBottom > viewStart && itemTop < viewEnd) {
-                            newVisibleItems.push({ item, index, layout: itemLayout });
-                        }
-                    });
+                    selectedPathSet = new Set(selection.map(sel => sel.path));
                     
-                    const existingCards = new Map(
-                        Array.from(cardholder.querySelectorAll('.lmm-gallery-card')).map(card => [card.dataset.path, card])
-                    );
-                    const visiblePaths = new Set(newVisibleItems.map(vi => vi.item.path));
+                    const visiblePaths = new Set();
+                    for (let index = startIndex; index <= endIndex; index++) visiblePaths.add(allItems[index].path);
                     
-                    existingCards.forEach((card, path) => {
+                    renderedCards.forEach((card, path) => {
                         if (!visiblePaths.has(path)) {
-                            card.remove();
+                            removeCard(card);
+                            renderedCards.delete(path);
                         }
                     });
                     
-                    newVisibleItems.forEach(({ item, index, layout }) => {
-                        let card = existingCards.get(item.path);
-                        if (!card) {
+                    const fragment = document.createDocumentFragment();
+                    for (let index = startIndex; index <= endIndex; index++) {
+                        const item = allItems[index];
+                        const layout = layoutData[index];
+                        if (!layout) continue;
+                        let card = renderedCards.get(item.path);
+                        const isNew = !card;
+                        if (isNew) {
                             card = createCardElement(item);
-                            cardholder.appendChild(card);
+                            renderedCards.set(item.path, card);
+                            fragment.appendChild(card);
                         }
                         
-                        card.style.left = `${layout.left}px`;
-                        card.style.top = `${layout.top}px`;
-                        card.style.width = `${layout.width}px`;
-                        
-                        if (selection.some(sel => sel.path === item.path)) {
-                            card.classList.add('lmm-selected');
-                        } else {
-                            card.classList.remove('lmm-selected');
+                        if (isNew || forcePosition || card._lmmIndex !== index) {
+                            card._lmmIndex = index;
+                            card.style.transform = `translate(${layout.left}px, ${layout.top}px)`;
+                            card.style.width = `${layout.width}px`;
+                            card.style.height = `${layout.height}px`;
                         }
                         
-                        if (selectedCardsForEditing.has(item.path)) {
-                            card.classList.add('lmm-edit-selected');
-                        } else {
-                            card.classList.remove('lmm-edit-selected');
-                        }
-                    });
+                        card.classList.toggle('lmm-selected', selectedPathSet.has(item.path));
+                        card.classList.toggle('lmm-edit-selected', selectedCardsForEditing.has(item.path));
+                    }
+                    if (fragment.childNodes.length) cardholder.appendChild(fragment);
                     renderSelectionBadges();
                 }
+                
+                const scheduleVisibleUpdate = () => {
+                    if (scrollRafPending) return;
+                    scrollRafPending = true;
+                    requestAnimationFrame(() => {
+                        scrollRafPending = false;
+                        updateVisibleItemsAndRender();
+                    });
+                };
                 
                 new ResizeObserver(debouncedLayout).observe(cardholder);
                 new ResizeObserver(() => renderBreadcrumb(pathInput.value)).observe(breadcrumbContainer);
@@ -1089,10 +1080,12 @@ app.registerExtension({
                 function renderSelectionBadges() {
                     galleryContainer.querySelectorAll('.lmm-selection-badge').forEach(badge => badge.remove());
                     const visibleSelectedCards = Array.from(cardholder.querySelectorAll('.lmm-gallery-card.lmm-selected'));
+                    if (visibleSelectedCards.length === 0) return;
+                    const selectionIndex = new Map(selection.map((item, i) => [item.path, i]));
                     
                     visibleSelectedCards.forEach(card => {
                         const path = card.dataset.path;
-                        const index = selection.findIndex(item => item.path === path);
+                        const index = selectionIndex.has(path) ? selectionIndex.get(path) : -1;
                         if (index > -1) {
                             const badge = document.createElement('div');
                             badge.className = 'lmm-selection-badge';
@@ -1177,9 +1170,9 @@ app.registerExtension({
                     if (item.type === 'dir') {
                         mediaHTML = `<div class="lmm-card-media-wrapper"><div class="lmm-folder-card"><div class="lmm-folder-icon">${folderSVG}</div><div class="lmm-folder-name">${item.name}</div></div></div>`;
                     } else if (item.type === 'image') {
-                        mediaHTML = `<div class="lmm-card-media-wrapper"><img src="/local_image_gallery/thumbnail?filepath=${encodeURIComponent(item.path)}&t=${item.mtime}" loading="lazy"></div>`;
+                        mediaHTML = `<div class="lmm-card-media-wrapper"><img src="/local_image_gallery/thumbnail?filepath=${encodeURIComponent(item.path)}&t=${item.mtime}" decoding="async"></div>`;
                     } else if (item.type === 'video') {
-                        mediaHTML = `<div class="lmm-card-media-wrapper"><img src="/local_image_gallery/thumbnail?filepath=${encodeURIComponent(item.path)}&t=${item.mtime}" loading="lazy"><div class="lmm-video-card-overlay">${videoSVG}</div></div>`;
+                        mediaHTML = `<div class="lmm-card-media-wrapper"><img src="/local_image_gallery/thumbnail?filepath=${encodeURIComponent(item.path)}&t=${item.mtime}" decoding="async"><div class="lmm-video-card-overlay">${videoSVG}</div></div>`;
                     } else if (item.type === 'audio') {
                         mediaHTML = `<div class="lmm-card-media-wrapper"><div class="lmm-audio-card"><div class="lmm-audio-icon">${audioSVG}</div><div class="lmm-audio-name">${item.name}</div></div></div>`;
                     }
@@ -1274,25 +1267,7 @@ app.registerExtension({
                     }
                     
                     const img = card.querySelector("img");
-                    if (img) {
-                        img.onload = () => {
-                            const itemIndex = allItems.findIndex(i => i.path === item.path);
-                            if (itemIndex > -1) {
-                                const newAspectRatio = img.naturalWidth / img.naturalHeight;
-                                if (allItems[itemIndex].aspectRatio !== newAspectRatio) {
-                                    allItems[itemIndex].aspectRatio = newAspectRatio;
-                                    debouncedLayout();
-                                }
-                            }
-                        };
-                        img.onerror = () => {
-                             const itemIndex = allItems.findIndex(i => i.path === item.path);
-                             if (itemIndex > -1 && !allItems[itemIndex].aspectRatio) {
-                                allItems[itemIndex].aspectRatio = 1.0; 
-                                debouncedLayout();
-                             }
-                        };
-                    }
+                    if (img) img.decoding = "async";
                     
                     return card;
                 };
@@ -1373,7 +1348,7 @@ app.registerExtension({
                     
                     const sortBy = controls.querySelector(".lmm-sort-by").value;
                     const sortOrder = controls.querySelector(".lmm-sort-order").value;
-                    let url = `/local_image_gallery/images?directory=${encodeURIComponent(directory)}&page=${page}&sort_by=${sortBy}&sort_order=${sortOrder}&show_images=${showImages}&show_videos=${showVideos}&show_audio=${showAudio}&filter_tag=${encodeURIComponent(filterTag)}&search_mode=${isGlobalSearch ? 'global' : 'local'}&filter_mode=${filterMode}&force_refresh=${forceRefresh}`;
+                    let url = `/local_image_gallery/images?directory=${encodeURIComponent(directory)}&page=${page}&sort_by=${sortBy}&sort_order=${sortOrder}&show_images=${showImages}&show_videos=${showVideos}&show_audio=${showAudio}&filter_tag=${encodeURIComponent(filterTag)}&search_mode=${isGlobalSearch ? 'global' : 'local'}&filter_mode=${filterMode}&force_refresh=${forceRefresh}&per_page=200`;
                     
                     if (selection.length > 0) {
                         selection.forEach(item => { url += `&selected_paths=${encodeURIComponent(item.path)}`; });
@@ -1402,7 +1377,8 @@ app.registerExtension({
                         
                         if (!append) {
                             allItems = items;
-                            cardholder.innerHTML = ''; 
+                            clearRenderedCards();
+                            galleryContainer.querySelectorAll('.lmm-selection-badge').forEach(badge => badge.remove());
                             cardholder.scrollTop = 0;
                         } else {
                             const existingPaths = new Set(allItems.map(i => i.path));
@@ -1754,7 +1730,7 @@ app.registerExtension({
                 });
                 
                 cardholder.onscroll = () => {
-                    updateVisibleItemsAndRender();
+                    scheduleVisibleUpdate();
                     if (cardholder.scrollTop + cardholder.clientHeight >= cardholder.scrollHeight - 300 && !isLoading && currentPage < totalPages) { 
                         fetchImages.call(this, currentPage + 1, true, false); 
                     } 
